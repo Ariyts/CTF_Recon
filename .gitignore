@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+state.db
+state.db-*
+projects/
+ctfrecon.out
+ctfrecon.pid
+.DS_Store

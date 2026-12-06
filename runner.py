@@ -1,0 +1,568 @@
+"""Исполнительный слой: tmux + файлы на диске.
+
+Одна tmux-сессия на проект (отдельный сокет `-L ctrecon`, чтобы не мешать
+личным сессиям). Окно = стадия. Каждая стадия пишет лог в logs/<key>.log
+и код возврата в logs/<key>.rc. Веб-слой только читает эти файлы — поэтому
+он может перезапускаться, не убивая сканы.
+"""
+
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import time
+
+SOCKET = "ctfrecon"
+
+TOOLS_REQUIRED = ["tmux"]
+TOOLS_OPTIONAL = ["masscan", "nmap", "httpx", "responder", "nxc", "curl",
+                  "ldapsearch", "redis-cli", "mongosh", "psql", "showmount",
+                  "rpcinfo", "nc", "tnscmd10g", "nmblookup", "smbclient"]
+
+
+# ------------------------------------------------------------- tmux ----
+
+def tmux(*args, check=False):
+    cmd = ["tmux", "-L", SOCKET] + list(args)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        if check and p.returncode != 0:
+            raise RuntimeError(f"tmux {' '.join(args)}: {p.stderr.strip()}")
+        return p
+    except FileNotFoundError:
+        raise RuntimeError("tmux не установлен (apt install tmux)")
+
+
+def server_ok():
+    return shutil.which("tmux") is not None
+
+
+def ensure_server():
+    tmux("start-server")
+    tmux("set-option", "-g", "remain-on-exit", "on")
+    tmux("set-option", "-g", "history-limit", "100000")
+    tmux("set-option", "-g", "status", "on")
+
+
+def session_name(slug):
+    return f"ctf-{slug}"
+
+
+def session_exists(slug):
+    return tmux("has-session", "-t", session_name(slug)).returncode == 0
+
+
+def ensure_session(slug):
+    ensure_server()
+    if not session_exists(slug):
+        tmux("new-session", "-d", "-s", session_name(slug), "-n", "main")
+        # первую пустую сессию сразу убиваем окно main позже, когда добавим своё
+    return session_name(slug)
+
+
+def window_exists(slug, win):
+    p = tmux("list-windows", "-t", session_name(slug), "-F", "#{window_name}")
+    if p.returncode != 0:
+        return False
+    return win in p.stdout.split()
+
+
+def list_windows(slug):
+    p = tmux("list-windows", "-t", session_name(slug), "-F", "#{window_name}")
+    if p.returncode != 0:
+        return []
+    return [w for w in p.stdout.split() if w != "main"]
+
+
+def new_window(slug, win, cmdline, keep=True):
+    """Запустить команду в новом окне (или respawn существующего)."""
+    ensure_session(slug)
+    target = f"{session_name(slug)}:{win}"
+    if window_exists(slug, win):
+        tmux("respawn-window", "-k", "-t", target, "bash", "-c", cmdline)
+    else:
+        tmux("new-window", "-d", "-t", session_name(slug), "-n", win,
+             "bash", "-c", cmdline)
+    if keep:
+        tmux("set-window-option", "-t", target, "remain-on-exit", "on")
+    # подчистим служебное окно main
+    tmux("kill-window", "-t", f"{session_name(slug)}:main")
+
+
+def kill_window(slug, win):
+    tmux("kill-window", "-t", f"{session_name(slug)}:{win}")
+
+
+def capture(slug, win, lines=200):
+    p = tmux("capture-pane", "-p", "-t", f"{session_name(slug)}:{win}", "-S", f"-{lines}")
+    return p.stdout if p.returncode == 0 else ""
+
+
+def kill_session(slug):
+    tmux("kill-session", "-t", session_name(slug))
+
+
+def attach_cmd(slug):
+    return f"tmux -L {SOCKET} attach -t {session_name(slug)}"
+
+
+# --------------------------------------------------- автодетект сети ----
+
+def scope_entries(scope_text):
+    out = []
+    for raw in scope_text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            out.append(line)
+    return out
+
+
+def count_scope_hosts(scope_text):
+    total = 0
+    for ent in scope_entries(scope_text):
+        try:
+            if "/" in ent:
+                net = ipaddress.ip_network(ent, strict=False)
+                total += net.num_addresses
+            else:
+                ipaddress.ip_address(ent)
+                total += 1
+        except ValueError:
+            total += 1
+    return total
+
+
+def auto_iface(scope_text):
+    for ent in scope_entries(scope_text):
+        probe = ent
+        try:
+            if "/" in ent:
+                net = ipaddress.ip_network(ent, strict=False)
+                probe = str(next(net.hosts(), net.network_address))
+        except ValueError:
+            probe = ent.split("/")[0]
+        try:
+            p = subprocess.run(["ip", "route", "get", probe],
+                               capture_output=True, text=True, timeout=5)
+            m = re.search(r"\bdev\s+(\S+)", p.stdout)
+            if m:
+                return m.group(1)
+        except Exception:
+            pass
+    # fallback: первый не-loopback интерфейс
+    try:
+        p = subprocess.run(["ip", "-brief", "link", "show"], capture_output=True, text=True, timeout=5)
+        for line in p.stdout.splitlines():
+            name = line.split()[0]
+            if name not in ("lo",) and not name.startswith(("docker", "veth")):
+                return name
+    except Exception:
+        pass
+    return "eth0"
+
+
+def auto_masscan_params(scope_text):
+    """Те же пороги, что в massscan_scan.sh."""
+    total = count_scope_hosts(scope_text)
+    if total <= 256:
+        return 1500, 2, 3, "~<256 хостов"
+    if total <= 512:
+        return 2500, 2, 4, "~/23"
+    if total <= 70000:
+        return 8000, 1, 8, "~/16"
+    return 10000, 1, 10, "> /16"
+
+
+# --------------------------------------------------- рендер команд ----
+
+TOOL_RE = re.compile(r"\{tool:([^}]*)\}")
+ENV_RE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*):?([^}]*)\}")
+VAR_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+
+
+def render(template, ctx):
+    def tool_sub(m):
+        parts = m.group(1).split(" ", 1)
+        exe = parts[0]
+        rest = parts[1] if len(parts) > 1 else ""
+        if shutil.which(exe):
+            return m.group(1)
+        return f"echo '[hint] нужен {exe}: apt/pipx install {exe}; вручную: {m.group(1)}'"
+    t = TOOL_RE.sub(tool_sub, template)
+
+    def env_sub(m):
+        return os.environ.get(m.group(1), m.group(2))
+    t = ENV_RE.sub(env_sub, t)
+
+    # подстановка простых {переменных}; неизвестные оставляем как есть
+    def var_sub(m):
+        name = m.group(1)
+        if name in ctx:
+            return str(ctx[name])
+        return m.group(0)
+    t = VAR_RE.sub(var_sub, t)
+    return t
+
+
+def build_ctx(project, pipeline, stage, outdir, extra=None):
+    scope_text = project.get("scope") or ""
+    iface = project.get("iface") or "auto"
+    if iface == "auto":
+        iface = auto_iface(scope_text)
+    rate, retries, wait, size_hint = auto_masscan_params(scope_text)
+    ctx = {
+        "project": project["name"],
+        "outdir": outdir,
+        "targets": os.path.join(outdir, "scope.txt"),
+        "exclude": os.path.join(outdir, "exclude_hosts.txt"),
+        "iface": iface,
+        "threads": "10",
+        "tool": "",
+        "rate": rate, "retries": retries, "wait": wait,
+        "size_hint": size_hint,
+        "top_ports": "1000",
+        "timeout": 8, "screenshots": "0",
+    }
+    # пользовательские значения перекрывают авто-дефолты, только если заполнены
+    for k, v in (pipeline.get("vars") or {}).items():
+        val = v.get("value", "") if isinstance(v, dict) else v
+        if val not in (None, ""):
+            ctx[k] = val
+    for k, v in (stage.get("vars") or {}).items():
+        val = v.get("value", "") if isinstance(v, dict) else v
+        if val not in (None, ""):
+            ctx[k] = val
+    # "auto" -> реальный интерфейс из автодетекта
+    if ctx.get("iface") in (None, "", "auto"):
+        ctx["iface"] = iface
+    for k in ("rate", "retries", "wait"):
+        if ctx.get(k) in (None, ""):
+            ctx[k] = {"rate": rate, "retries": retries, "wait": wait}[k]
+    if extra:
+        ctx.update(extra)
+    return ctx
+
+
+# --------------------------------------------- генерация скриптов ----
+
+def _sh(s):
+    return shlex.quote(str(s))
+
+
+def write_scope_files(outdir, scope, exclude):
+    def norm(text):
+        return "\n".join(scope_entries(text)) + "\n" if scope_entries(text) else ""
+    with open(os.path.join(outdir, "scope.txt"), "w") as f:
+        f.write(norm(scope))
+    ex = norm(exclude)
+    ex_path = os.path.join(outdir, "exclude_hosts.txt")
+    if not ex:
+        ex = ""
+        open(ex_path, "w").close()
+    else:
+        with open(ex_path, "w") as f:
+            f.write(ex)
+    return ex_path
+
+
+def stage_paths(outdir, key):
+    logs = os.path.join(outdir, "logs")
+    os.makedirs(logs, exist_ok=True)
+    return (os.path.join(logs, f"{key}.log"), os.path.join(logs, f"{key}.rc"))
+
+
+def write_stage_script(outdir, key, command, env):
+    """Скрипт-обёртка стадии: лог + rc."""
+    run_dir = os.path.join(outdir, "run")
+    os.makedirs(run_dir, exist_ok=True)
+    log, rc = stage_paths(outdir, key)
+    path = os.path.join(run_dir, f"{key}.sh")
+    lines = ["#!/bin/bash", "# generated by ctfrecon", f"cd {_sh(outdir)}"]
+    for k, v in env.items():
+        lines.append(f"export {k}={_sh(v)}")
+    lines.append("set -o pipefail")
+    lines.append(f"rm -f {_sh(rc)}")
+    lines.append("(")
+    lines.append(command)
+    lines.append(f") 2>&1 | tee -a {_sh(log)}")
+    lines.append("rc=${PIPESTATUS[0]}")
+    lines.append(f"echo \"$rc\" > {_sh(rc)}")
+    lines.append("exit $rc")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o755)
+    return path, log, rc
+
+
+def stage_env(ctx):
+    return {
+        "OUTDIR": ctx["outdir"], "PROJECT": ctx["project"], "IFACE": ctx["iface"],
+        "TARGETS": ctx["targets"], "EXCLUDE": ctx["exclude"], "TOOL": "",
+        "THREADS": str(ctx.get("threads", "10")), "TIMEOUT": str(ctx.get("timeout", 8)),
+        "SCREENSHOTS": str(ctx.get("screenshots", "0")),
+    }
+
+
+# ------------------------------------------------ web runner ----
+
+WEB_RUNNER_TMPL = r"""#!/bin/bash
+# Сгенерировано ctfrecon: web-стадия за один прогон по всем спискам URL.
+cd "$OUTDIR" || exit 1
+RESULTS="$OUTDIR/webRecon.jsonl"
+: > "$RESULTS"
+LIVE_ALL="$OUTDIR/webLive.txt"
+: > "$LIVE_ALL"
+
+have_httpx() {
+  command -v httpx >/dev/null || return 1
+  httpx -h 2>&1 | grep -qi -- '-threads' || return 1
+  return 0
+}
+
+if ! have_httpx; then
+  echo "[-] httpx (ProjectDiscovery) не найден или это не PD-версия."
+  echo "    Установи: go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest"
+  echo "    Стадия завершится с ошибкой, но найденные списки URL останутся на диске."
+  exit 2
+fi
+
+process_list() {
+  local INPUT="$1" TAG="$2"
+  [ -s "$INPUT" ] || { echo "[ ] $INPUT пуст — пропуск"; return; }
+  local BASE LIVE HTTPX_LIVE LEGACY
+  BASE=$(basename "$INPUT" .txt)
+  LIVE="$OUTDIR/${BASE}_live.txt"
+  HTTPX_LIVE="$OUTDIR/${BASE}_live_httpx.txt"
+  LEGACY="$OUTDIR/${BASE}_live_curl_legacy.txt"
+
+  echo ""
+  echo "==== [$TAG] $(wc -l < "$INPUT") URL ===="
+  echo "[1/4] httpx — проверка живости..."
+  httpx -l "$INPUT" -mc 200,301,302,401,403 -threads "$THREADS" -timeout "$TIMEOUT" \
+        -retries 2 -no-fallback-scheme -silent -o "$HTTPX_LIVE"
+  echo "    httpx: $(wc -l < "$HTTPX_LIVE")"
+
+  echo "[2/4] curl legacy-TLS fallback для https..."
+  > "$LEGACY"
+  local url code
+  while read -r url; do
+    [ -z "$url" ] && continue
+    grep -qxF "$url" "$HTTPX_LIVE" 2>/dev/null && continue
+    code=$(curl -s -o /dev/null -w "%{http_code}" -k --tlsv1.0 \
+           --ciphers 'DEFAULT:@SECLEVEL=0' --connect-timeout 8 --max-time 15 "$url" 2>/dev/null)
+    code=${code:-000}
+    case "$code" in
+      200|301|302|401|403) echo "[+] legacy-TLS $url -> $code"; echo "$url" >> "$LEGACY";;
+    esac
+  done < <(grep '^https://' "$INPUT")
+
+  cat "$HTTPX_LIVE" "$LEGACY" 2>/dev/null | sed -E 's#:443$##; s#:80$##' | sort -u > "$LIVE"
+  echo "[3/4] живых после dedup: $(wc -l < "$LIVE")"
+
+  if [ -s "$LIVE" ]; then
+    echo "[4/4] enrich (title/status/tech/favicon)..."
+    if [ "$SCREENSHOTS" = "1" ]; then
+      mkdir -p "$OUTDIR/screenshots"
+      httpx -l "$LIVE" -title -status-code -tech-detect -favicon -json \
+            -screenshot -system-chrome -srd "$OUTDIR/screenshots" -silent >> "$RESULTS"
+    else
+      httpx -l "$LIVE" -title -status-code -tech-detect -favicon -json -silent >> "$RESULTS"
+    fi
+    sed "s#\$#\t$TAG#" "$LIVE" >> "$OUTDIR/webLive.txt"
+  fi
+}
+
+process_list "$OUTDIR/web_hosts_url.txt" web
+process_list "$OUTDIR/admin_web_hosts_url.txt" admin
+
+sort -u "$LIVE_ALL" -o "$LIVE_ALL" 2>/dev/null
+echo ""
+echo "==== Готово: webLive.txt ($(wc -l < "$LIVE_ALL" 2>/dev/null || echo 0)) ===="
+echo ""
+echo "Ручные проверки (по умолчанию не запускаются):"
+echo "  nmap -sV --script http-default-accounts -iL $LIVE_ALL"
+echo "  nuclei -l $LIVE_ALL -tags default-login -o $OUTDIR/nuclei_default_login.txt"
+exit 0
+"""
+
+
+# ------------------------------------------------ service runner ----
+
+SVC_LIB_TMPL = r"""#!/bin/bash
+# lib: одна проверка на один хост. Пишет base64-строку в results.jsonl.
+RESULTS="$OUTDIR/service_results.jsonl"
+emit() {
+  local check="$1" ip="$2" port="$3" svc="$4" rc="$5" b64="$6"
+  exec 9>>"$RESULTS.lock"
+  flock 9
+  printf '@@RECON|%s|%s|%s|%s|%s|%s@@\n' "$check" "$ip" "$port" "$svc" "$rc" "$b64" >> "$RESULTS"
+  flock -u 9
+  exec 9>&-
+}
+run_check() {
+  local check="$1" ip="$2" port="$3" svc="$4" timeout_s="$5"; shift 5
+  local cmd="$*"
+  local out rc b64
+  out=$(timeout "$timeout_s" bash -c "$cmd" 2>&1); rc=$?
+  b64=$(printf '%s' "$out" | base64 -w0 2>/dev/null || printf '%s' "$out" | base64 | tr -d '\n')
+  local d="$OUTDIR/service/$check"
+  mkdir -p "$d"
+  printf '%s' "$out" > "$d/${ip}_${port}.out"
+  emit "$check" "$ip" "$port" "$svc" "$rc" "$b64"
+}
+"""
+
+
+def host_file_for_service(outdir, service):
+    """Имя файла со списком хостов для сервиса (после split masscan)."""
+    mapping = {
+        "smb": "smb_hosts.txt", "netbios": "netbios_hosts.txt", "ldap": "ldap_hosts.txt",
+        "ftp": "ftp_hosts.txt", "ssh": "ssh_hosts.txt", "telnet": "telnet_hosts.txt",
+        "smtp": "smtp_hosts.txt", "mssql": "mssql_hosts.txt", "mysql": "mysql_hosts.txt",
+        "postgres": "postgres_hosts.txt", "redis": "redis_hosts.txt", "mongo": "mongodb_hosts.txt",
+        "elastic": "elastic_hosts.txt", "nfs": "nfs_hosts.txt", "vnc": "vnc_hosts.txt",
+        "oracle": "oracle_hosts.txt", "memcached": "memcached_hosts.txt", "docker": "docker_hosts.txt",
+        "k8s": "k8s_hosts.txt", "rdp": "rdp_hosts.txt", "winrm": "winrm_hosts.txt",
+        "rpc": "rpc_hosts.txt", "kerberos": "kerberos_hosts.txt",
+    }
+    name = mapping.get(service, f"{service}_hosts.txt")
+    p = os.path.join(outdir, name)
+    if os.path.exists(p):
+        return p
+    return os.path.join(outdir, "all_live_hosts.txt")
+
+
+def write_service_scripts(outdir, pipeline):
+    """Сгенерировать lib + по скрипту на каждую проверку + входной runner."""
+    run_dir = os.path.join(outdir, "run")
+    os.makedirs(run_dir, exist_ok=True)
+    lib = os.path.join(run_dir, "svc_lib.sh")
+    with open(lib, "w") as f:
+        f.write(SVC_LIB_TMPL)
+    os.chmod(lib, 0o755)
+
+    checks = pipeline.get("service_checks") or []
+    generated = []
+    for chk in checks:
+        if not chk.get("enabled", True):
+            continue
+        key = chk["key"]
+        svc = chk.get("service", "")
+        ports = chk.get("ports") or []
+        threads = "10"
+        script = os.path.join(run_dir, f"check_{key}.sh")
+        hostfile = host_file_for_service(outdir, svc)
+        lines = [
+            "#!/bin/bash",
+            f"# check: {chk.get('name', key)}",
+            'cd "$OUTDIR" || exit 1',
+            f"SELF={_sh(script)}",
+            'source "$OUTDIR/run/svc_lib.sh"',
+            f"HOSTFILE={_sh(hostfile)}",
+            f"PORTS={_sh(' '.join(str(p) for p in ports))}",
+            f"CMD={_sh(chk.get('cmd', ''))}",
+            f"CHECK={_sh(key)}",
+            f"SVC={_sh(svc)}",
+            'RUNFILE="$OUTDIR/run/run_${CHECK}.sh"',
+            f"BASE_TIMEOUT=${{TIMEOUT:-8}}",
+            f"TOFF={int(chk.get('timeout_off', 5))}",
+            'if [ -s "$HOSTFILE" ]; then awk \'NF{print $1}\' "$HOSTFILE" | sort -u > "$RUNFILE"; fi',
+            'if [ ! -s "$RUNFILE" ]; then echo "[ ] $CHECK: нет хостов в $HOSTFILE"; exit 0; fi',
+            'echo ""; echo "==== $CHECK: $(wc -l < "$RUNFILE") хостов ===="',
+            'run_pair() {',
+            '  local ip="$1" port="$2"',
+            '  local cmd="$CMD"',
+            '  cmd="${cmd//\\{ip\\}/$ip}"',
+            '  cmd="${cmd//\\{port\\}/$port}"',
+            '  cmd="${cmd//\\{ports\\}/$PORTS}"',
+            '  cmd="${cmd//\\{service\\}/$SVC}"',
+            '  cmd="${cmd//\\{outdir\\}/$OUTDIR}"',
+            '  cmd="${cmd//\\{timeout\\}/$((BASE_TIMEOUT + TOFF))}"',
+            '  cmd="${cmd//\\{cf_timeout\\}/$((BASE_TIMEOUT + TOFF))}"',
+            '  run_check "$CHECK" "$ip" "$port" "$SVC" "$((BASE_TIMEOUT + TOFF))" "$cmd"',
+            '}',
+            '# запуск одной пары через рекурсию (надёжнее export -f + xargs)',
+            'if [ "$1" = "--pair" ]; then run_pair "$2" "$3"; exit $?; fi',
+            'pairs() {',
+            '  while read -r ip; do',
+            '    [ -z "$ip" ] && continue',
+            '    for p in $PORTS; do echo "$ip $p"; done',
+            '  done < "$RUNFILE"',
+            '}',
+            'export HOSTFILE PORTS CMD CHECK SVC BASE_TIMEOUT TOFF',
+            'pairs | xargs -P "${THREADS:-10}" -n 2 bash "$SELF" --pair',
+            'echo "[ok] $CHECK завершена"',
+        ]
+        with open(script, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(script, 0o755)
+        generated.append((key, script, chk))
+
+    runner = os.path.join(outdir, "_service_runner.sh")
+    with open(runner, "w") as f:
+        f.write("#!/bin/bash\n# generated\ncd \"$OUTDIR\" || exit 1\n"
+                'for s in "$OUTDIR"/run/check_*.sh; do [ -f "$s" ] || continue; bash "$s"; done\n'
+                'echo "==== service recon завершён ===="\n')
+    os.chmod(runner, 0o755)
+    return generated
+
+
+def write_window_check_script(outdir, chk):
+    """Скрипт для проверки, запущенной в отдельном tmux-окне."""
+    run_dir = os.path.join(outdir, "run")
+    os.makedirs(run_dir, exist_ok=True)
+    path = os.path.join(run_dir, f"window_{chk['key']}.sh")
+    log, rc = stage_paths(outdir, f"chk_{chk['key']}")
+    hostfile = host_file_for_service(outdir, chk.get("service", ""))
+    ports = " ".join(str(p) for p in (chk.get("ports") or []))
+    lines = [
+        "#!/bin/bash",
+        f"cd {_sh(outdir)}",
+        f"export OUTDIR={_sh(outdir)}",
+        f"export THREADS={_sh(str(chk.get('_threads', '10')))}",
+        f"export TIMEOUT={_sh(str(chk.get('_timeout', '8')))}",
+        'source "$OUTDIR/run/svc_lib.sh"',
+        f"rm -f {_sh(rc)}",
+        "(",
+        f"bash \"$OUTDIR/run/check_{chk['key']}.sh\"",
+        f") 2>&1 | tee -a {_sh(log)}",
+        "rc=${PIPESTATUS[0]}",
+        f"echo \"$rc\" > {_sh(rc)}",
+    ]
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o755)
+    return path, log, rc
+
+
+# ------------------------------------------------ подготовка ----
+
+def prepare_project_files(project, pipeline, outdir):
+    os.makedirs(outdir, exist_ok=True)
+    for sub in ("logs", "run", "artifacts", "screenshots", "service"):
+        os.makedirs(os.path.join(outdir, sub), exist_ok=True)
+    write_scope_files(outdir, project.get("scope", ""), project.get("exclude", ""))
+    with open(os.path.join(outdir, "_web_runner.sh"), "w") as f:
+        f.write(WEB_RUNNER_TMPL)
+    os.chmod(os.path.join(outdir, "_web_runner.sh"), 0o755)
+    write_service_scripts(outdir, pipeline)
+
+
+def log_tail(path, offset=0, limit=200_000):
+    if not os.path.exists(path):
+        return "", offset
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        if offset <= 0 or offset > size:
+            start = max(0, size - limit)
+        else:
+            start = offset
+        f.seek(start)
+        data = f.read(limit)
+        new_size = f.tell()
+    text = data.decode("utf-8", errors="replace")
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+    return text, new_size
