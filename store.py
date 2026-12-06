@@ -69,6 +69,11 @@ CREATE TABLE IF NOT EXISTS stage_state (
     cmd TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(project_id, stage_key)
 );
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+
 CREATE TABLE IF NOT EXISTS hints (
     project_id INTEGER NOT NULL,
     hint_key TEXT NOT NULL,
@@ -307,3 +312,54 @@ def hint_toggle(pid, key, done):
                        " ON CONFLICT(project_id, hint_key) DO UPDATE SET done=excluded.done",
                        (pid, key, int(done)))
         conn().commit()
+
+
+# ------------------------------------------------------------- миграции ----
+
+PIPELINE_SCHEMA_VERSION = "2"   # 2 = добавлены vars verbose у web/service
+
+
+def migrate_pipelines():
+    """Подмешать в сохранённые пайплайны новые переменные и поля стадий из default.
+
+    Старые проекты (в т.ч. state.db из репозитория) не должны требовать
+    пересоздания, чтобы получить новые ручки вроде «Показывать команды».
+    """
+    import pipelines
+    fresh = pipelines.default_pipeline()
+    fresh_by_key = {s["key"]: s for s in fresh.get("stages", [])}
+    with _LOCK:
+        c = conn()
+        row = c.execute("SELECT value FROM meta WHERE key='pipeline_schema'").fetchone()
+        if row and row["value"] == PIPELINE_SCHEMA_VERSION:
+            return 0
+        changed = 0
+        for proj in c.execute("SELECT id FROM projects").fetchall():
+            pid = proj["id"]
+            data, ver = get_pipeline(pid)
+            if not data:
+                continue
+            dirty = False
+            for st in data.get("stages", []):
+                f = fresh_by_key.get(st.get("key"))
+                if not f:
+                    continue
+                # добавляем недостающие vars (значения существующих не трогаем)
+                vars_ = st.setdefault("vars", {})
+                for k, v in (f.get("vars") or {}).items():
+                    if k not in vars_:
+                        vars_[k] = v
+                        dirty = True
+                # новые служебные поля стадии
+                for k in ("hint", "gate", "kind", "name"):
+                    if k not in st and k in f:
+                        st[k] = f[k]
+                        dirty = True
+            if dirty:
+                save_pipeline(pid, data, "migrate: новые переменные стадий")
+                changed += 1
+        c.execute("INSERT INTO meta(key, value) VALUES('pipeline_schema', ?)"
+                  " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                  (PIPELINE_SCHEMA_VERSION,))
+        c.commit()
+        return changed

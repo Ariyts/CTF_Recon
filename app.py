@@ -813,6 +813,9 @@ def main():
     if not args.demo:
         _check_root()
     store.init()
+    n = store.migrate_pipelines()
+    if n:
+        print(f"[migrate] обновлены пайплайны проектов: {n}", flush=True)
     api_cls = API
     handler = make_handler(api_cls)
     def scheduler_loop():
