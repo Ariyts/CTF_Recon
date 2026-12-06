@@ -531,6 +531,66 @@ class API:
         text = runner.capture(project["name"], win, lines)
         return {"text": text}
 
+    # ------------------------- профили / стоп -------------------------
+
+    @staticmethod
+    def profiles_list():
+        return {"profiles": pipelines.profile_names()}
+
+    @staticmethod
+    def profile_detail(key):
+        prof = pipelines.PROFILES.get(key)
+        if not prof:
+            return 404, {"error": "нет профиля"}
+        return {"key": key, "name": prof["name"], "description": prof.get("description", ""),
+                "params": prof.get("params", []),
+                "steps": [{"id": s["id"], "name": s["name"],
+                           "enabled": s.get("enabled", True),
+                           "parallel": s.get("parallel", False),
+                           "command": s["command"]} for s in prof.get("steps", [])]}
+
+    @staticmethod
+    def profile_apply(pid, body):
+        project = store.get_project(pid)
+        key = body.get("profile", "")
+        ok, msg, ver = orchestrator.apply_profile(project, key)
+        if not ok:
+            return 400, {"error": msg}
+        return {"ok": True, "message": msg, "version": ver}
+
+    @staticmethod
+    def pipeline_stop(pid):
+        project = store.get_project(pid)
+        stopped = orchestrator.stop_pipeline(project)
+        return {"ok": True, "stopped": stopped}
+
+    @staticmethod
+    def project_summary(pid):
+        project = store.get_project(pid)
+        return orchestrator.project_summary(project)
+
+    @staticmethod
+    def pipeline_export(pid):
+        data, ver = orchestrator._pipeline(pid)
+        project = store.get_project(pid)
+        return {"project": project["name"], "version": ver,
+                "pipeline": data}
+
+    @staticmethod
+    def pipeline_import(pid, body):
+        data = body.get("pipeline")
+        if not isinstance(data, dict):
+            return 400, {"error": "нужен объект pipeline в теле"}
+        err = validate_pipeline(data)
+        if err:
+            return 400, {"error": err}
+        ver = store.save_pipeline(pid, data, body.get("note") or "import")
+        project = store.get_project(pid)
+        outdir = orchestrator.project_dir(project)
+        if os.path.isdir(outdir):
+            runner.prepare_project_files(project, data, outdir)
+        return {"ok": True, "version": ver}
+
     @staticmethod
     def tmux_restore(pid):
         """Восстановить сессию: пересоздать окна незавершённых/упавших стадий."""
@@ -632,6 +692,13 @@ def make_handler(api):
         ("GET", r"^/api/projects/(\d+)/checks/([\w-]+)/status$"): lambda h, m, q, b: api.check_status(int(m.group(1)), m.group(2)),
         ("POST", r"^/api/projects/(\d+)/checks/([\w-]+)/collect$"): lambda h, m, q, b: api.check_collect(int(m.group(1)), m.group(2)),
         ("POST", r"^/api/projects/(\d+)/checks/test$"): lambda h, m, q, b: api.check_test(int(m.group(1)), b),
+        ("GET", r"^/api/profiles$"): lambda h, m, q, b: api.profiles_list(),
+        ("GET", r"^/api/profiles/([\w-]+)$"): lambda h, m, q, b: api.profile_detail(m.group(1)),
+        ("POST", r"^/api/projects/(\d+)/profile$"): lambda h, m, q, b: api.profile_apply(int(m.group(1)), b),
+        ("POST", r"^/api/projects/(\d+)/stop$"): lambda h, m, q, b: api.pipeline_stop(int(m.group(1))),
+        ("GET", r"^/api/projects/(\d+)/summary$"): lambda h, m, q, b: api.project_summary(int(m.group(1))),
+        ("GET", r"^/api/projects/(\d+)/pipeline/export$"): lambda h, m, q, b: api.pipeline_export(int(m.group(1))),
+        ("POST", r"^/api/projects/(\d+)/pipeline/import$"): lambda h, m, q, b: api.pipeline_import(int(m.group(1)), b),
         ("GET", r"^/api/projects/(\d+)/tmux$"): lambda h, m, q, b: api.tmux_info(int(m.group(1))),
         ("GET", r"^/api/projects/(\d+)/tmux/capture$"): lambda h, m, q, b: api.tmux_capture(int(m.group(1)), q),
         ("POST", r"^/api/projects/(\d+)/tmux/restore$"): lambda h, m, q, b: api.tmux_restore(int(m.group(1))),

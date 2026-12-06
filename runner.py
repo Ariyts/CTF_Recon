@@ -215,6 +215,7 @@ def build_ctx(project, pipeline, stage, outdir, extra=None):
     rate, retries, wait, size_hint = auto_masscan_params(scope_text)
     ctx = {
         "project": project["name"],
+        "base": os.path.dirname(os.path.abspath(__file__)),
         "outdir": outdir,
         "targets": os.path.join(outdir, "scope.txt"),
         "exclude": os.path.join(outdir, "exclude_hosts.txt"),
@@ -406,7 +407,9 @@ run_check() {
   local check="$1" ip="$2" port="$3" svc="$4" timeout_s="$5"; shift 5
   local cmd="$*"
   local out rc b64
-  out=$(timeout "$timeout_s" bash -c "$cmd" 2>&1); rc=$?
+  local t0 t1
+  out=$(timeout --kill-after=2 "$timeout_s" bash -c "$cmd" 2>&1); rc=$?
+  [ "$rc" = "124" ] || [ "$rc" = "137" ] && out="[TIMEOUT ${timeout_s}s] $out"
   b64=$(printf '%s' "$out" | base64 -w0 2>/dev/null || printf '%s' "$out" | base64 | tr -d '\n')
   local d="$OUTDIR/service/$check"
   mkdir -p "$d"
@@ -482,6 +485,7 @@ def write_service_scripts(outdir, pipeline):
             '  cmd="${cmd//\\{outdir\\}/$OUTDIR}"',
             '  cmd="${cmd//\\{timeout\\}/$((BASE_TIMEOUT + TOFF))}"',
             '  cmd="${cmd//\\{cf_timeout\\}/$((BASE_TIMEOUT + TOFF))}"',
+            '  cmd="${cmd//\\{guest_user\\}/${GUEST_USER:-qwe}}"',
             '  run_check "$CHECK" "$ip" "$port" "$SVC" "$((BASE_TIMEOUT + TOFF))" "$cmd"',
             '}',
             '# запуск одной пары через рекурсию (надёжнее export -f + xargs)',
@@ -492,7 +496,8 @@ def write_service_scripts(outdir, pipeline):
             '    for p in $PORTS; do echo "$ip $p"; done',
             '  done < "$RUNFILE"',
             '}',
-            'export HOSTFILE PORTS CMD CHECK SVC BASE_TIMEOUT TOFF',
+            'GUEST_USER="${GUEST_USER:-qwe}"',
+            'export HOSTFILE PORTS CMD CHECK SVC BASE_TIMEOUT TOFF GUEST_USER',
             'pairs | xargs -P "${THREADS:-10}" -n 2 bash "$SELF" --pair',
             'echo "[ok] $CHECK завершена"',
         ]

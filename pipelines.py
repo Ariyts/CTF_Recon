@@ -12,7 +12,7 @@
 import re
 
 TEMPLATES = {"project": "{project}", "tool": "{tool}", "targets": "{targets}",
-             "outdir": "{outdir}", "threads": "{threads}", "iface": "{iface}"}
+             "outdir": "{outdir}", "base": "{base}", "threads": "{threads}", "iface": "{iface}"}
 
 # ---------------------------------------------------------------- стадии ----
 
@@ -179,7 +179,7 @@ DEFAULT_SERVICE_CHECKS = [
          "nxc smb {ip} -u \"\" -p \"\" --shares",
          [{"kind": "count", "min": 1, "severity": "high",
            "title": "SMB null session: доступ к шарам"}],
-         severity="high", hint="Проверка guest-сессии: {tool:nxc smb {ip} -u qwe -p '' --shares}"),
+         severity="high", hint="Проверка guest-сессии: nxc smb {ip} -u {guest_user} -p '' --shares"),
     _mod("smb_ms17_010", "MS17-010 (EternalBlue)", "smb", ["445"],
          "nxc smb {ip} -M ms17-010", severity="critical",
          parse=[{"kind": "count", "min": 1, "regex": "VULNERABLE",
@@ -219,7 +219,8 @@ DEFAULT_SERVICE_CHECKS = [
            "severity": "info", "title": "SSH"}],
          hint="Ручной баннер: {tool:" + PING.replace("PING", "SSH-2.0-probe") + "}"),
     _mod("telnet_banner", "Telnet баннер", "telnet", ["23"],
-         PING,
+         "bash -c 'nc -w {timeout} -z {ip} 23 && echo TCP_OPEN; "
+         "printf \"\\r\\n\" | timeout 3 nc {ip} 23 | head -c 300'",
          [{"kind": "capture", "regex": "(?s)(\\S.{2,})", "group": 1,
            "severity": "high", "title": "Telnet отвечает (открытый текст, часто без пароля)"}],
          timeout_off=0, severity="high"),
@@ -360,3 +361,72 @@ def default_pipeline():
         "service_checks": checks,
         "hints": [dict(h) for h in DEFAULT_HINTS],
     }
+
+
+# ------------------------------------------------------- профили ----
+
+# Идея взята из второго проекта (pipelines/*.json): набор шагов с {{ПЕРЕМЕННЫМИ}}.
+# У нас это конвертируется в версию пайплайна проекта.
+
+PROFILES = {
+    "full": {
+        "name": "Полный recon",
+        "description": "Responder → masscan → nmap-ping → merge → nmap top/all → web → service",
+        "params": [
+            {"key": "IFACE", "label": "Интерфейс", "default": "auto"},
+            {"key": "TOP_PORTS", "label": "Top-ports", "default": "1000"},
+            {"key": "MASS_CAN_RATE", "label": "Masscan rate", "default": ""},
+        ],
+        "steps": [
+            {"id": "responder", "name": "Responder", "command": "responder -I {{IFACE}} -v", "enabled": True},
+            {"id": "masscan", "name": "Masscan", "command": "masscan -iL {targets} -p \"{ports}\" --rate {rate} --retries {retries} -e {iface} --wait {wait} --excludefile {exclude} -oL {outdir}/masscan.txt", "enabled": True, "parallel": True},
+            {"id": "nmap_ping", "name": "Nmap ping", "command": "nmap -sn -n -iL {targets} --excludefile {exclude} -oG {outdir}/nmap_ping.gnmap", "enabled": True, "parallel": True},
+            {"id": "nmap_top", "name": "Nmap top-ports", "command": "nmap -sC -sV --reason -Pn -T4 --top-ports {top_ports} --excludefile {exclude} -iL {outdir}/all_live_hosts.txt -oA {outdir}/nmap_top", "enabled": True},
+            {"id": "nmap_all", "name": "Nmap all-ports", "command": "nmap -p- -sC -sV --reason -Pn -T4 --excludefile {exclude} -iL {outdir}/all_live_hosts.txt -oA {outdir}/nmap_all", "enabled": False},
+            {"id": "web", "name": "Web recon", "command": "bash {outdir}/_web_runner.sh", "enabled": True},
+            {"id": "service", "name": "Service recon", "command": "bash {outdir}/_service_runner.sh", "enabled": True},
+        ],
+    },
+    "web_only": {
+        "name": "Только web",
+        "description": "Без masscan: httpx по текущим web-спискам + nuclei CVE (включить вручную)",
+        "params": [],
+        "steps": [
+            {"id": "web", "name": "Web recon", "command": "bash {outdir}/_web_runner.sh", "enabled": True},
+            {"id": "nuclei_cve", "name": "Nuclei CVE (не запускается автоматически)", "command": "echo 'nuclei -l {outdir}/webLive.txt -severity critical,high -o {outdir}/nuclei_cve.txt'", "enabled": False},
+        ],
+    },
+    "service_v2": {
+        "name": "Service recon v2 (внешний)",
+        "description": "Запускает service_recon_v2.py (thread-pool версия) вместо встроенного раннера",
+        "params": [{"key": "THREADS", "label": "Потоков", "default": "10"},
+                   {"key": "TIMEOUT", "label": "Таймаут, сек", "default": "8"}],
+        "keep_enabled": ["masscan"],
+        "steps": [
+            {"id": "service", "name": "Service recon v2",
+             "command": "python3 {base}/scripts/service_recon_v2.py {outdir} -t {threads} -T {timeout} -v",
+             "enabled": True},
+        ],
+    },
+    "smb_only": {
+        "name": "Только SMB",
+        "description": "Bulk-модули nxc по текущему smb_hosts.txt: ms17-010, smbghost, coerce, timeroast",
+        "params": [],
+        "steps": [
+            {"id": "smb_bulk", "name": "SMB bulk", "command": "bash {outdir}/run/check_smb_ms17_010.sh && bash {outdir}/run/check_smb_smbghost.sh && bash {outdir}/run/check_smb_coerce.sh && bash {outdir}/run/check_smb_timeroast.sh", "enabled": True},
+        ],
+    },
+}
+
+
+def profile_names():
+    return [{"key": k, "name": v["name"], "description": v.get("description", ""),
+             "steps": len(v.get("steps", [])), "params": len(v.get("params", []))}
+            for k, v in PROFILES.items()]
+
+
+def profile_command(profile, stage_id):
+    for s in profile.get("steps", []):
+        if s["id"] == stage_id:
+            return s["command"]
+    return None

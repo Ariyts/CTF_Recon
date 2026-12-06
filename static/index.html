@@ -88,6 +88,7 @@ code,.mono{font-family:var(--mono)}
 .stage.failed{border-left-color:var(--err)}
 .stage.pending{border-left-color:#4b5563}
 .stage.stopped{border-left-color:var(--warn)}
+.stage.off{opacity:.45;filter:grayscale(.5)}
 .stage.blocked{border-left-color:#5c4a1e}
 .stage .deps{font-size:11px;color:var(--dim)}
 .pill{font-size:10.5px;padding:1px 7px;border-radius:20px;border:1px solid var(--line);color:var(--dim)}
@@ -100,6 +101,17 @@ code,.mono{font-family:var(--mono)}
   font-size:12px;line-height:1.45;padding:10px 12px;white-space:pre-wrap;word-break:break-all;
   max-height:340px;overflow:auto;color:#c9d1d9}
 .term .lg-hl{color:#7ee787}
+.logline{display:block;white-space:pre-wrap;word-break:break-all}
+.logline.crit{color:#ff7b72;font-weight:600}
+.logline.error{color:#ffa198}
+.logline.step{color:#79c0ff;font-weight:600}
+.logline.done{color:#7ee787}
+.logline.info{color:#e3b341}
+.logline.warn{color:#d29922}
+.qf{display:inline-block;padding:1px 7px;border-radius:4px;font-size:10.5px;cursor:pointer;
+  border:1px solid var(--line);color:var(--dim);margin-left:6px}
+.qf:hover{color:var(--tx);border-color:#444c56}
+.qf.on{background:var(--acc2);border-color:var(--acc2);color:#fff}
 .term::-webkit-scrollbar{width:9px}.term::-webkit-scrollbar-thumb{background:#2d333b;border-radius:9px}
 /* findings */
 .frow{display:grid;grid-template-columns:88px 1fr auto;gap:10px;align-items:start;
@@ -223,6 +235,15 @@ async function api(path, method='GET', body=null){
   if (!r.ok) throw new Error(data.error || ('HTTP '+r.status));
   return data;
 }
+function classifyLine(line){
+  if (/CRITICAL|УЯЗВИМ|VULNERABLE|!!|NO_AUTH|UNAUTH/i.test(line)) return 'crit';
+  if (/\bTIMEOUT\b|timeout \(|error|Error|[-]\s/i.test(line)) return 'error';
+  if (/\[CTF-STEP\]|^\[\*\]|====/.test(line)) return 'step';
+  if (/\[CTF-DONE\]|OK|готово|done/i.test(line)) return 'info';
+  if (/warning|Warning|warning:/i.test(line)) return 'warn';
+  return '';
+}
+
 let toastTimer = null;
 function toast(msg, isErr=false){
   const t = $('#toast');
@@ -280,7 +301,19 @@ async function loadProject(){
   const d = await api('/api/projects/'+S.pid);
   S.project = d;
   S.counts = d.findings || {};
+  if (!S.profiles){
+    try { S.profiles = (await api('/api/profiles')).profiles || []; } catch(e){ S.profiles = []; }
+  }
   renderSidebar();
+  renderSummary();
+}
+function renderSummary(){
+  const bar = document.getElementById('summary');
+  if (!bar || !S.project) return;
+  const f = S.counts || {};
+  const chips = ['critical','high','medium','low','info']
+    .filter(s => f[s]).map(s => `<span class="sev ${s}" style="display:inline-block;padding:1px 7px">${s} ${f[s]}</span>`).join(' ');
+  bar.innerHTML = chips || '<span class="mini">находок пока нет</span>';
 }
 async function tick(){
   if (!S.pid) return;
@@ -339,11 +372,13 @@ function renderTop(){
   const alive = p.session_alive;
   tb.innerHTML = `
     <h2>${esc(p.name)} <span class="badge ${alive?'run':'dead'}">${alive?'tmux жива':'tmux нет'}</span></h2>
+    <span id="summary" style="display:flex;gap:4px;flex-wrap:wrap"></span>
     <span class="spacer"></span>
     <span class="kbd" title="Восстановить сессию" onclick="restoreSession()">${esc(p.attach)}</span>
     <button class="sm" onclick="copyBtn('${esc(p.attach)}')">attach</button>
     <button class="sm" onclick="restoreSession()">↻ восстановить</button>
     <button class="sm" onclick="settingsModal()">⚙ настройки</button>`;
+  renderSummary();
 }
 
 /* ============================== content dispatcher ============================== */
@@ -472,6 +507,15 @@ function renderStages(){
   let h = '';
   if (crit) h += `<div class="notice" style="border-color:#5c2b2b;background:#2b1616;color:#ff9b9b">
       ⚠ Критичных находок: <b>${crit}</b>. <a href="#/p/${S.pid}/triage" onclick="event.preventDefault();go('#/p/${S.pid}/triage')">Открыть триаж →</a></div>`;
+  h += `<div class="card" style="margin-bottom:12px">
+    <div class="row"><h3 style="margin-right:10px">Профили</h3>
+      ${(S.profiles||[]).map(pr=>`<button class="sm" title="${esc(pr.description)}" onclick="profileModal('${pr.key}')">${esc(pr.name)}</button>`).join('')}
+      <span class="spacer" style="flex:1"></span>
+      <button class="sm" onclick="exportPipeline()">↓ экспорт</button>
+      <button class="sm" onclick="importPipelinePrompt()">↑ импорт</button>
+    </div>
+    <div class="sub" style="margin-top:6px">Профиль = набор включённых стадий и их команды. Применяется как новая версия пайплайна (см. «Пайплайн» → история).</div>
+  </div>`;
   h += `<div class="grid g2">`;
   for (const st of p.stages){
     const status = st.status || 'pending';
@@ -485,9 +529,9 @@ function renderStages(){
       if (String(shown).length > 30) shown = String(shown).split(',').length + ' поз.';
       return `<span class="pill" title="${esc(lbl)}: ${esc(val||'')}">${esc(k)}: <b>${esc(shown)}</b></span>`;
     }).join(' ');
-    h += `<div class="card stage ${status}">
+    h += `<div class="card stage ${status} ${st.enabled===false?'off':''}">
       <h3><span style="color:${status==='running'?'var(--ok)':status==='done'?'var(--acc)':status==='failed'?'var(--err)':status==='stopped'?'var(--warn)':'#666'}">${ST_ICON[status]||'○'}</span>
-        ${esc(st.name)} <span class="pill ${status}">${status}</span>
+        ${esc(st.name)} <span class="pill ${status}">${status}</span>${st.enabled===false?'<span class="pill">выкл</span>':''}
         ${st.kind==='longrun'?'<span class="pill">longrun</span>':''}
         ${st.gate==='manual'?'<span class="pill">manual</span>':''}</h3>
       <div class="sub">${esc(st.hint||'')}</div>
@@ -502,6 +546,15 @@ function renderStages(){
       </div>
       <div style="margin-top:8px">${state.cmd?`<div class="kbd" style="max-width:100%;display:block" onclick="copyBtn(${JSON.stringify(state.cmd).replace(/"/g,'&quot;')})">${esc(state.cmd)}</div>`:''}</div>
       <div id="log_${st.key}" style="margin-top:9px;display:${isOpen?'block':'none'}">
+        <div class="row" style="margin-bottom:5px">
+          <span class="mini">фильтр:</span>
+          <span class="qf on" data-f="all" onclick="setLogFilter('${st.key}','all',this)">всё</span>
+          <span class="qf" data-f="crit" onclick="setLogFilter('${st.key}','crit',this)">критичное</span>
+          <span class="qf" data-f="error" onclick="setLogFilter('${st.key}','error',this)">ошибки</span>
+          <span class="qf" data-f="step" onclick="setLogFilter('${st.key}','step',this)">шаги</span>
+          <span class="spacer" style="flex:1"></span>
+          <button class="sm" onclick="downloadLog('${st.key}')">↓ .log</button>
+        </div>
         <div class="term" id="term_${st.key}">нажми «лог»…</div>
       </div>
     </div>`;
@@ -516,6 +569,7 @@ function renderStages(){
       <div class="sub">Одноразовый перезапуск всех включённых стадий (кроме responder).</div>
       <div class="row" style="margin-top:10px">
         <button class="primary" onclick="startAll()">⟳ Запустить весь пайплайн</button>
+        <button class="danger" onclick="stopAll()">■ Остановить все стадии</button>
         <button onclick="runHints()">ручные проверки (hints) → вкладка «Подсказки»</button>
       </div></div>`;
   c.innerHTML = h;
@@ -545,16 +599,56 @@ function toggleLog(key){
   }
   if (S.openStage===key) pollLog(key);
 }
+function appendLogLines(term, text){
+  if (!text) return;
+  const frag = document.createDocumentFragment();
+  for (const line of text.split('\n')){
+    const d = document.createElement('span');
+    d.className = 'logline ' + classifyLine(line);
+    d.textContent = line + '\n';
+    d.dataset.cls = classifyLine(line);
+    frag.appendChild(d);
+  }
+  term.appendChild(frag);
+  term.scrollTop = term.scrollHeight;
+}
+function setLogFilter(key, f, btn){
+  S.logFilter = S.logFilter || {};
+  S.logFilter[key] = f;
+  const box = document.getElementById('log_'+key);
+  if (!box) return;
+  box.querySelectorAll('.qf').forEach(b => b.classList.toggle('on', b.dataset.f === f));
+  box.querySelectorAll('.logline').forEach(l => {
+    l.style.display = (f === 'all' || l.dataset.cls === f) ? '' : 'none';
+  });
+}
 async function pollLog(key){
   const el = document.getElementById('term_'+key);
   if (!el) return;
   try {
     const off = S.logOffsets[key] || 0;
     const d = await api(`/api/projects/${S.pid}/stages/${key}/log?offset=${off}`);
-    if (d.log){ el.textContent += d.log; el.scrollTop = el.scrollHeight; }
+    if (d.log){ appendLogLines(el, d.log); }
     S.logOffsets[key] = d.offset;
     if (!el.textContent.trim()) el.textContent = '— пока пусто —';
+    const f = (S.logFilter||{})[key];
+    if (f && f !== 'all') setLogFilter(key, f);
   } catch(e){ el.textContent = 'ошибка: '+e.message; }
+}
+async function downloadLog(key){
+  try {
+    const d = await api(`/api/projects/${S.pid}/stages/${key}/log?offset=0`);
+    const blob = new Blob([d.log || ''], {type:'text/plain'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = `${S.project.name}_${key}.log`; a.click();
+  } catch(e){ toast(e.message, true); }
+}
+async function stopAll(){
+  try {
+    const d = await api(`/api/projects/${S.pid}/stop`,'POST',{});
+    toast('остановлено: '+(d.stopped||[]).join(', ') || 'нечего было останавливать');
+    await loadProject(); renderStages();
+  } catch(e){ toast(e.message, true); }
 }
 async function startAll(){
   try { const d = await api(`/api/projects/${S.pid}/start`,'POST',{force:true});
@@ -571,6 +665,56 @@ async function restoreSession(){
   catch(e){ toast(e.message, true); }
 }
 function runHints(){ go('#/p/'+S.pid+'/hints'); }
+
+async function applyProfile(key){
+  if (!confirm('Применить профиль «'+key+'»? Он станет новой версией пайплайна проекта.')) return;
+  try {
+    const d = await api(`/api/projects/${S.pid}/profile`,'POST',{profile:key});
+    toast(d.message + ' (v' + d.version + ')');
+    await loadProject(); renderStages();
+  } catch(e){ toast(e.message, true); }
+}
+async function profileModal(key){
+  let d;
+  try { d = await api('/api/profiles/'+key); } catch(e){ toast(e.message, true); return; }
+  const stepRows = d.steps.map((s,i)=>`<tr>
+      <td>${i+1}</td>
+      <td><b>${esc(s.name)}</b> <span class="mini">(${esc(s.id)})</span></td>
+      <td>${s.enabled?'<span class="pill done">on</span>':'<span class="pill">off</span>'}
+          ${s.parallel?'<span class="pill" style="color:var(--med)">⇉</span>':''}</td>
+      <td class="mono mini" style="word-break:break-all">${esc(s.command)}</td></tr>`).join('');
+  modal(`<h2>Профиль: ${esc(d.name)}</h2>
+    <div class="sub" style="color:var(--dim);font-size:12.5px">${esc(d.description)}</div>
+    <div class="sep"></div>
+    <table><thead><tr><th>#</th><th>Стадия</th><th>Вкл</th><th>Команда</th></tr></thead>
+      <tbody>${stepRows}</tbody></table>
+    <div class="sep"></div>
+    <div class="row"><button class="primary" onclick="closeModal();applyProfile('${esc(key)}')">Применить профиль</button>
+      <span class="spacer" style="flex:1"></span><button onclick="closeModal()">Закрыть</button></div>`);
+}
+async function exportPipeline(){
+  try {
+    const d = await api(`/api/projects/${S.pid}/pipeline/export`);
+    const blob = new Blob([JSON.stringify(d, null, 2)], {type:'application/json'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = `${S.project.name}_pipeline_v${d.version}.json`; a.click();
+  } catch(e){ toast(e.message, true); }
+}
+async function importPipelinePrompt(){
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.accept = '.json';
+  inp.onchange = async () => {
+    const f = inp.files[0]; if (!f) return;
+    try {
+      const data = JSON.parse(await f.text());
+      const body = {pipeline: data.pipeline || data, note: 'import ' + f.name};
+      const d = await api(`/api/projects/${S.pid}/pipeline/import`,'POST',body);
+      toast('импортировано как v' + d.version);
+      await loadProject(); renderStages();
+    } catch(e){ toast('импорт: ' + e.message, true); }
+  };
+  inp.click();
+}
 
 /* ============================== TRIAGE ============================== */
 async function loadFindings(silent=false){

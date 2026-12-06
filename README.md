@@ -5,16 +5,6 @@
 Каждая стадия живёт в своём tmux-окне на отдельном сокете `ctfrecon` — сканы переживают
 рестарт веба и обрыв SSH. Веб-слой стримит логи, парсит артефакты и складывает находки в триаж.
 
-## Скриншоты
-
-| Обзор | Триаж |
-|---|---|
-| ![overview](docs/screenshot-overview.png) | ![triage](docs/screenshot-triage.png) |
-
-| Пайплайн | Проверки |
-|---|---|
-| ![pipeline](docs/screenshot-pipeline.png) | ![checks](docs/screenshot-checks.png) |
-
 ## Требования
 
 - Kali Linux (или любой Linux), root (`masscan`, `responder` требуют raw sockets)

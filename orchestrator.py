@@ -254,6 +254,31 @@ def start_pipeline(project, keys=None, force=False):
     return started
 
 
+def apply_profile(project, profile_key):
+    """Применить профиль (набор стадий) к проекту: сохранить новой версией пайплайна."""
+    import pipelines as pl_mod
+    prof = pl_mod.PROFILES.get(profile_key)
+    if not prof:
+        return False, f"неизвестный профиль: {profile_key}", 0
+    data, _ = _pipeline(project["id"])
+    by_id = {s["key"]: s for s in data.get("stages", [])}
+    enabled_ids = [s["id"] for s in prof["steps"] if s.get("enabled", True)]
+    cmd_overrides = {s["id"]: s["command"] for s in prof["steps"]}
+    allowed_extra = set(prof.get("keep_enabled", []))
+    for st in data.get("stages", []):
+        st["enabled"] = st["key"] in enabled_ids or st["key"] in allowed_extra
+        if st["key"] in cmd_overrides:
+            st["cmd"] = cmd_overrides[st["key"]]
+        if st["kind"] == "stage" and st["key"] in enabled_ids and st["key"] not in cmd_overrides:
+            st["enabled"] = False
+    ver = store.save_pipeline(project["id"], data, f"profile: {profile_key}")
+    outdir = project_dir(project)
+    if os.path.isdir(outdir):
+        with open(os.path.join(outdir, "pipeline.json"), "w") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+    return True, f"применён профиль {prof['name']}", ver
+
+
 def scheduler_tick(project, only_keys=None, force=False):
     """Запустить все pending-стадии, у которых готовы зависимости.
 
@@ -297,6 +322,23 @@ def scheduler_tick(project, only_keys=None, force=False):
         ARMED.discard(project["id"])
         store.update_project(project["id"], status="done")
     return launched
+
+
+def stop_pipeline(project):
+    """Остановить все окна стадий и снять пайплайн «с взвода»."""
+    pipeline, _ = _pipeline(project["id"])
+    ARMED.discard(project["id"])
+    stopped = []
+    for st in pipeline.get("stages", []):
+        key = st["key"]
+        if st.get("kind") == "internal":
+            continue
+        if runner.session_exists(project["name"]) and runner.window_exists(project["name"], key):
+            runner.kill_window(project["name"], key)
+            _mark(project, key, "stopped", "stopped")
+            stopped.append(key)
+    store.update_project(project["id"], status="stopped")
+    return stopped
 
 
 def start_responder(project):
@@ -426,6 +468,20 @@ def collect_responder(project):
             dedup=f"responder|{item['kind']}|{item['value']}")
         n += 1 if added else 0
     return loot
+
+
+def project_summary(project):
+    """Краткая сводка для UI header: stage statuses + findings counts + ip count."""
+    pipeline, _ = _pipeline(project["id"])
+    stages = {s["key"]: stage_status(project, s["key"]) for s in pipeline.get("stages", [])}
+    counts = store.finding_counts(project["id"])
+    outdir = project_dir(project)
+    live = 0
+    p = os.path.join(outdir, "live_hosts.txt")
+    if os.path.exists(p):
+        live = sum(1 for _ in open(p))
+    return {"stages": stages, "findings": counts, "live_hosts": live,
+            "windows": runner.list_windows(project["name"]) if runner.session_exists(project["name"]) else []}
 
 
 def export_hosts(project):
