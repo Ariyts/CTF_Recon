@@ -105,8 +105,29 @@ def kill_session(slug):
     tmux("kill-session", "-t", session_name(slug))
 
 
+def socket_path():
+    """Полный путь к сокету: tmux -L кладёт его в /tmp/tmux-<UID>/<name>.
+    Под root это /tmp/tmux-0/, и обычному юзеру туда нет доступа — главный источник
+    «no sessions» при `tmux -L ctrecon attach` из юзер-шелла."""
+    return f"/tmp/tmux-{os.geteuid()}/{SOCKET}"
+
+
 def attach_cmd(slug):
     return f"tmux -L {SOCKET} attach -t {session_name(slug)}"
+
+
+def diag_info():
+    """Диагностика окружения для веба: где сокет, под кем процесс, жива ли сессия."""
+    import glob
+    sockets = sorted(glob.glob("/tmp/tmux-*/" + SOCKET))
+    return {
+        "euid": os.geteuid(),
+        "user": os.environ.get("USER") or os.environ.get("LOGNAME") or "",
+        "socket": socket_path(),
+        "sockets_on_disk": sockets,
+        "tmux_ok": server_ok(),
+        "attach_prefix": ("sudo tmux" if os.geteuid() == 0 else "tmux"),
+    }
 
 
 # --------------------------------------------------- автодетект сети ----

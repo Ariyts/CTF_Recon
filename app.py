@@ -81,6 +81,8 @@ class API:
             "ifaces": ifaces,
             "sessions": [p["name"] for p in store.list_projects()],
             "version": 1,
+            "diag": runner.diag_info(),
+            "tmux_cmd": "sudo tmux -L ctfrecon ls" if os.geteuid() == 0 else "tmux -L ctfrecon ls",
         }
 
     @staticmethod
@@ -161,7 +163,7 @@ class API:
             data["stages"].append(rec)
         data["findings"] = store.finding_counts(pid)
         data["session_alive"] = runner.session_exists(project["name"])
-        data["attach"] = runner.attach_cmd(project["name"])
+        data["attach"] = (("sudo " if os.geteuid() == 0 else "") + runner.attach_cmd(project["name"]))
         return data
 
     @staticmethod
@@ -521,7 +523,7 @@ class API:
         alive = runner.session_exists(project["name"])
         windows = runner.list_windows(project["name"]) if alive else []
         return {"alive": alive, "windows": windows,
-                "attach": runner.attach_cmd(project["name"])}
+                "attach": (("sudo " if os.geteuid() == 0 else "") + runner.attach_cmd(project["name"]))}
 
     @staticmethod
     def tmux_capture(pid, query):

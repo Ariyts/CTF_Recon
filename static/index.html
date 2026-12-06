@@ -374,7 +374,7 @@ function renderTop(){
     <h2>${esc(p.name)} <span class="badge ${alive?'run':'dead'}">${alive?'tmux жива':'tmux нет'}</span></h2>
     <span id="summary" style="display:flex;gap:4px;flex-wrap:wrap"></span>
     <span class="spacer"></span>
-    <span class="kbd" title="Восстановить сессию" onclick="restoreSession()">${esc(p.attach)}</span>
+    <span class="kbd" title="Клик — скопировать" onclick="copyBtn('${esc(p.attach)}')">${esc(p.attach)}</span>
     <button class="sm" onclick="copyBtn('${esc(p.attach)}')">attach</button>
     <button class="sm" onclick="restoreSession()">↻ восстановить</button>
     <button class="sm" onclick="settingsModal()">⚙ настройки</button>`;
@@ -406,8 +406,13 @@ async function renderHome(){
   try { sys = await api('/api/system'); } catch(e){}
   const t = sys.tools || {};
   const toolChips = Object.keys(t).map(k=>`<span class="tool ${t[k]?'y':'n'}" title="${t[k]?'найден':'не найден'}">${k}</span>`).join('');
+  S.sys = sys;
   c.innerHTML = `
     <div style="max-width:860px;margin:0 auto">
+      <div class="card" style="margin-bottom:14px">
+        <h3>Диагностика</h3>
+        <div id="diagbody"><span class="mini">загрузка…</span></div>
+      </div>
       <div class="grid g3" style="margin-bottom:18px">
         <div class="card"><h3>1 · Один прогон</h3><div class="sub">Masscan → nmap-ping → merge → nmap top/all · web · service. Responder — отдельным окном до конца CTF.</div></div>
         <div class="card"><h3>2 · tmux-сессии</h3><div class="sub">Каждая стадия — окно. Переживает рестарт веба и обрыв SSH. Attach-команда в шапке.</div></div>
@@ -422,6 +427,28 @@ async function renderHome(){
         <span class="mini">${(sys.ifaces||[]).map(i=>`<span class="kbd">${esc(i.name)}</span>`).join(' ')}</span></div>
       </div>
     </div>`;
+  S.sys = sys;
+  renderDiag(sys);
+}
+function renderDiag(sys){
+  const el = document.getElementById('diagbody');
+  if (!el) return;
+  const d = sys.diag || {};
+  const rows = [];
+  rows.push(`<div class="row"><span class="mini" style="width:150px">процесс</span>
+      <b>UID ${d.euid}${d.euid===0?' (root)':''}</b> ${d.tmux_ok?'<span class="pill done">tmux есть</span>':'<span class="pill failed">tmux нет</span>'}</div>`);
+  rows.push(`<div class="row"><span class="mini" style="width:150px">сокет tmux</span>
+      <code class="mono" style="font-size:12px">${esc(d.socket||'')}</code>
+      ${(d.sockets_on_disk||[]).length?'<span class="pill done">на диске</span>':'<span class="pill">ещё не создан</span>'}</div>`);
+  rows.push(`<div class="row"><span class="mini" style="width:150px">команда attach</span>
+      <span class="kbd" onclick="copyBtn('${esc(sys.tmux_cmd||'')}')">${esc(sys.tmux_cmd||'')}</span></div>`);
+  if (sys.diag && sys.diag.euid === 0){
+    rows.push(`<div class="warnbox" style="margin:10px 0 0">
+      Приложение работает под <b>root</b> — его tmux-сервер лежит в <code>/tmp/tmux-0/</code>,
+      и из обычного аккаунта команда <code>tmux -L ctrecon attach</code> даст <b>«no sessions»</b>.
+      Смотри через <b>sudo</b> или зайди root-шеллом: <code>sudo -i</code>.</div>`);
+  }
+  el.innerHTML = rows.join('');
 }
 
 /* ============================== NEW PROJECT ============================== */
