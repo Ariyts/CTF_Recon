@@ -106,6 +106,36 @@ ctfrecon/
 └── start.sh          # запуск в фоне через nohup
 ```
 
+## Что видно в tmux-окне
+
+Каждая стадия печатает **баннер** до запуска и итог после:
+
+```
+┌─ Nmap top-ports [nmap_top] ────────────────────────────
+│ started : 2026-12-06 13:26:02
+│ host    : kali  (euid 0)
+│ dir     : projects/htb
+│ cmd     : nmap -sC -sV --reason -Pn -T4 --top-ports 1000 ...
+└─ output ───────────────────────────────────────────────
+<живой вывод>
+── Nmap top-ports finished: rc=0, 22s ──
+```
+
+- команда стадии видна целиком (то же, что `cmd` в карточке стадии в вебе);
+- вывод **стримится построчно**: включён `PYTHONUNBUFFERED=1` + `stdbuf -oL`, иначе
+  python-утилиты (responder, httpx, nuclei) копят вывод в буфере и окно молчит до завершения;
+- web- и service-стадии работают в режиме «показывать команды» (`verbose`, по умолчанию **1**):
+  в окне видно `+ httpx -l ...`, `[10.10.10.5:445] $ nxc smb ... (timeout 8s)` и `ok/rc=` по каждому хосту.
+  В карточке стадии это переключается переменной `verbose`.
+
+Если окно выглядит «замершим» — смотри не в веб-лог, а в сам tmux:
+
+```bash
+sudo tmux -L ctrecon attach -t ctf-<проект>
+# или копия панели в файл:
+sudo tmux -L ctrecon capture-pane -p -t ctf-<проект>:responder | tail -40
+```
+
 ## Как это работает
 
 1. Создание проекта → tmux-сессия `ctf-<name>`, окна: `responder`, `masscan`, `nmap_ping`,

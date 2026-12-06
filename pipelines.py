@@ -134,6 +134,7 @@ DEFAULT_STAGES = [
         "cmd": "bash {outdir}/_web_runner.sh",
         "vars": {
             "screenshots": {"value": "0", "label": "Скриншоты (1/0)"},
+            "verbose": {"value": "1", "label": "Показывать команды (1/0)"},
             "threads": {"value": "50", "label": "Потоков httpx"},
             "timeout": {"value": "10", "label": "Таймаут httpx (сек)"},
         },
@@ -148,6 +149,7 @@ DEFAULT_STAGES = [
         "cmd": "bash {outdir}/_service_runner.sh",
         "vars": {
             "threads": {"value": "10", "label": "Параллельных проверок на модуль"},
+            "verbose": {"value": "1", "label": "Показывать команды (1/0)"},
             "timeout": {"value": "8", "label": "Таймаут на хост (сек)"},
         },
         "outputs": {"results": "{outdir}/service/"},

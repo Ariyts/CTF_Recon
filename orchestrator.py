@@ -196,7 +196,8 @@ def run_stage(project, key, force=False):
             for k in st["vars"]:
                 if k in ctx:
                     env[k.upper()] = str(ctx[k])
-        script, log, rc = runner.write_stage_script(outdir, key, cmd, env)
+        script, log, rc = runner.write_stage_script(outdir, key, cmd, env,
+                                                   title=f"{st.get('name', key)} [{key}]")
         if force and os.path.exists(rc):
             os.remove(rc)
         elif os.path.exists(rc) and not force:
@@ -353,7 +354,8 @@ def start_responder(project):
     ctx = _ctx(project, pipeline, st)
     cmd = runner.render(st["cmd"], ctx)
     script, log, rc = runner.write_stage_script(outdir, "responder", cmd,
-                                                runner.stage_env(ctx))
+                                                runner.stage_env(ctx),
+                                                title="Responder [responder]")
     if os.path.exists(rc):
         os.remove(rc)
     store.stage_set(project["id"], "responder", status="running", started=store.now(), cmd=cmd)
