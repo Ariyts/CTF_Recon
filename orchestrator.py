@@ -6,6 +6,7 @@
 
 import json
 import os
+import re
 import threading
 import time
 
@@ -46,8 +47,11 @@ def stage_status(project, key):
     st = store.stage_all(project["id"]).get(key) or {}
     if os.path.exists(rc):
         return st.get("status") if st.get("status") in ("done", "failed") else "done"
-    if runner.session_exists(project["name"]) and runner.window_exists(project["name"], key):
+    if runner.pane_alive(project["name"], key):
         return "running"
+    if runner.session_exists(project["name"]) and runner.window_exists(project["name"], key):
+        # окно осталось (remain-on-exit), но процесс умер: стадия завершилась
+        return st.get("status", "done")
     return st.get("status", "pending")
 
 
@@ -338,8 +342,47 @@ def stop_pipeline(project):
             runner.kill_window(project["name"], key)
             _mark(project, key, "stopped", "stopped")
             stopped.append(key)
+        elif runner.session_exists(project["name"]) and \
+                runner.window_exists(project["name"], f"chk_{key}"):
+            pass  # окна проверок чистятся отдельно
     store.update_project(project["id"], status="stopped")
     return stopped
+
+
+def responder_health(project):
+    """Живой ли responder: окно есть, процесс есть, нет ли ошибок старта.
+
+    Возвращает dict: alive, pid, busy (занятые порты), errors (строки лога
+    'Error starting ...').
+    """
+    slug = project["name"]
+    alive = runner.pane_alive(slug, "responder")
+    pid = None
+    if alive:
+        p = runner.tmux("list-panes", "-t", f"{runner.session_name(slug)}:responder",
+                        "-F", "#{pane_pid}")
+        if p.returncode == 0 and p.stdout.strip():
+            try:
+                pid = int(p.stdout.split()[0])
+            except ValueError:
+                pid = None
+    outdir = project_dir(project)
+    log, _rc = runner.stage_paths(outdir, "responder")
+    errors = []
+    if os.path.exists(log):
+        try:
+            text = open(log, encoding="utf-8", errors="replace").read()
+            ansi = re.compile(r"\x1b\[[0-9;]*m")
+            for ln in text.splitlines():
+                clean = ansi.sub("", ln).strip()
+                # отсекаем баннер: строка 'cmd : <команда>' может содержать текст ошибки
+                if "Error starting" in clean and not clean.startswith(("│", "┌", "└", "cmd")):
+                    errors.append(clean)
+        except OSError:
+            pass
+    return {"alive": bool(alive), "pid": pid,
+            "busy": runner.busy_ports() if alive and errors else [],
+            "errors": errors}
 
 
 def start_responder(project):
@@ -347,9 +390,25 @@ def start_responder(project):
     st = _stage_by_key(pipeline, "responder")
     if not st:
         return False, "нет стадии responder"
-    if runner.session_exists(project["name"]) and runner.window_exists(project["name"], "responder"):
-        return True, "уже запущен"
     outdir = project_dir(project)
+    log, _ = runner.stage_paths(outdir, "responder")
+
+    # 1) уже крутится и окно не умерло? тогда честно говорим об этом
+    health = responder_health(project)
+    if health["alive"]:
+        return True, "уже запущен; если надо — перезапусти кнопкой «restart» или в его окне"
+
+    # 2) порты: responder молча пишет 'Error starting ...', если 53/80/445 заняты
+    busy = runner.busy_ports()
+    if busy:
+        hints = "; ".join(runner.port_hint(p) for p in busy[:6])
+        tail = "" if len(busy) <= 6 else f" и ещё {len(busy)-6}"
+        # это не фатально: автозапуск продолжается, но в лог уйдёт предупреждение
+        warn = (f"занятые порты: {hints}{tail}. Responder их пропустит "
+                f"(это нормально, если там уже твои сервисы: веб-превью, smbd и т.п.)")
+    else:
+        warn = ""
+
     runner.prepare_project_files(project, pipeline, outdir)
     ctx = _ctx(project, pipeline, st)
     cmd = runner.render(st["cmd"], ctx)
@@ -358,13 +417,47 @@ def start_responder(project):
                                                 title="Responder [responder]")
     if os.path.exists(rc):
         os.remove(rc)
+    if warn:
+        try:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(f"[!] {warn}\n")
+        except OSError:
+            pass
     store.stage_set(project["id"], "responder", status="running", started=store.now(), cmd=cmd)
     runner.new_window(project["name"], "responder", f"bash {script}")
     return True, cmd
 
 
+def _kill_stage_process(project, key):
+    """Убить процесс стадии по pid-файлу (иначе responder переживёт закрытие окна)."""
+    import signal, time as _t
+    pidfile = runner.stage_pid_path(project_dir(project), key)
+    if not os.path.exists(pidfile):
+        return False
+    try:
+        pid = int(open(pidfile).read().strip())
+    except (ValueError, OSError):
+        return False
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(os.getpgid(pid), sig)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # процесс под root, мы не можем — сообщаем
+            return False
+        _t.sleep(0.4)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+    return True
+
+
 def stop_stage(project, key):
-    runner.kill_window(project["name"], key)
+    _kill_stage_process(project, key)
+    if runner.window_exists(project["name"], key):
+        runner.kill_window(project["name"], key)
     _mark(project, key, "stopped", "stopped")
     return True
 

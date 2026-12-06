@@ -77,15 +77,39 @@ def list_windows(slug):
     return [w for w in p.stdout.split() if w != "main"]
 
 
+GENERATED_SH = re.compile(r"^[~/\w.-]*/run/[\w.-]+\.sh$")
+
+
+def shell_wrap(cmdline, outdir=None):
+    """Выполнить сгенерированный скрипт и оставить в окне ЖИВОЙ shell.
+
+    Скрипт стадии — служебный: в нём длинная команда, которую неудобно
+    набирать вручную. Когда он заканчивается, окно не должно умирать
+    (иначе «Pane is dead» и в него не вписаться). Поэтому запускаем его
+    и сразу отдаём управление интерактивному bash в каталоге проекта:
+    виден баннер+вывод стадии, а ниже — приглашение, где можно дописать
+    любую команду руками.
+    """
+    m = re.match(r"^(?:bash|sh)\s+(\S+)$", (cmdline or "").strip())
+    if m and GENERATED_SH.match(m.group(1)):
+        return m.group(1)
+    return None
+
+
 def new_window(slug, win, cmdline, keep=True):
     """Запустить команду в новом окне (или respawn существующего)."""
     ensure_session(slug)
     target = f"{session_name(slug)}:{win}"
-    if window_exists(slug, win):
-        tmux("respawn-window", "-k", "-t", target, "bash", "-c", cmdline)
+    script = shell_wrap(cmdline)
+    if script:
+        # скрипт — подпроцессом (в нём есть exit), после него — живой prompt
+        argv = ["bash", "-ic", f'bash {script}; __rc=$?; echo; echo "[окно живо, это твой shell; стадия вышла с rc=$__rc]"; exec bash -i']
     else:
-        tmux("new-window", "-d", "-t", session_name(slug), "-n", win,
-             "bash", "-c", cmdline)
+        argv = ["bash", "-c", cmdline]
+    if window_exists(slug, win):
+        tmux("respawn-window", "-k", "-t", target, *argv)
+    else:
+        tmux("new-window", "-d", "-t", session_name(slug), "-n", win, *argv)
     if keep:
         tmux("set-window-option", "-t", target, "remain-on-exit", "on")
     # подчистим служебное окно main
@@ -94,6 +118,14 @@ def new_window(slug, win, cmdline, keep=True):
 
 def kill_window(slug, win):
     tmux("kill-window", "-t", f"{session_name(slug)}:{win}")
+
+
+def pane_alive(slug, win):
+    """Окно есть и процесс в нём ещё жив (а не 'Pane is dead')."""
+    if not (session_exists(slug) and window_exists(slug, win)):
+        return False
+    p = tmux("list-panes", "-t", f"{session_name(slug)}:{win}", "-F", "#{pane_dead}")
+    return p.returncode == 0 and p.stdout.strip() == "0"
 
 
 def capture(slug, win, lines=200):
@@ -290,10 +322,56 @@ def write_scope_files(outdir, scope, exclude):
     return ex_path
 
 
+def stage_pid_path(outdir, key):
+    return os.path.join(outdir, "logs", f"{key}.pid")
+
+
 def stage_paths(outdir, key):
     logs = os.path.join(outdir, "logs")
     os.makedirs(logs, exist_ok=True)
     return (os.path.join(logs, f"{key}.log"), os.path.join(logs, f"{key}.rc"))
+
+
+def _slug_of(label, key):
+    """ctf-<slug> из заголовка стадии ("Masscan [masscan]" -> "masscan")."""
+    base = (label or key).split(" [")[0].strip().lower()
+    base = re.sub(r"[^a-z0-9_-]+", "-", base).strip("-")
+    return base or key
+
+
+STATUS_PANEL_TMPL = r"""#!/bin/bash
+# Панель «что происходит»: чей это shell, что крутится, какие порты заняты.
+# Держится в окне responder/стадии, чтобы дебажить без выхода из tmux.
+export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+echo "── панель $(date '+%H:%M:%S') ── пользователь $(whoami) (uid $(id -u)), машина $(hostname)"
+if [ -n "$1" ]; then
+  echo -n "   окна сессии $1: "; tmux -L ctrecon list-windows -t "$1" -F '#{window_name}' 2>/dev/null | tr '\n' ' '
+  echo
+fi
+' ' ' || echo 'сессия не tmux'
+echo
+if command -v ss >/dev/null; then
+  echo "   слушают (TCP):"
+  ss -ltnp 2>/dev/null | awk 'NR>1 {printf "     %-22s %s
+", $4, $6}' | sed 's/  */ /g' | head -12
+fi
+busy=""
+for p in 21 25 53 80 88 110 135 139 143 389 443 445 587 1433 3389 5985 5986 3141; do
+  (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && busy="$busy $p" && exec 3>&-
+done
+[ -n "$busy" ] && echo "   заняты responder'у:$busy" && echo "   → выключи брокеров: sudo systemctl stop smbd nmbd apache2 nginx postfix named rpcbind winbind 2>/dev/null; или в responder: -w убрать нужные"
+echo "   подсказка: это твой shell, можно писать команды; Ctrl-b d — выйти из tmux."
+"""
+
+
+def write_status_panel(outdir):
+    run_dir = os.path.join(outdir, "run")
+    os.makedirs(run_dir, exist_ok=True)
+    path = os.path.join(run_dir, "status_panel.sh")
+    with open(path, "w") as f:
+        f.write(STATUS_PANEL_TMPL)
+    os.chmod(path, 0o755)
+    return path
 
 
 def write_stage_script(outdir, key, command, env, title=None):
@@ -315,6 +393,13 @@ def write_stage_script(outdir, key, command, env, title=None):
     lines.append("set -o pipefail")
     lines.append(f"rm -f {_sh(rc)}")
     lines.append(f"__ctf_log={_sh(log)}")
+    # панель стадии: что крутится, где смотреть вживую, чей это терминал
+    lines.append("{")
+    lines.append("  printf '\\033[2m│ панель  : bash %s %s\\033[0m\\n' "
+                 + _sh("run/status_panel.sh") + " " + _sh(session_name(env.get("PROJECT", _slug_of(label, key)))))
+    lines.append("  printf '\\033[2m│ смотреть: tmux -L ctrecon attach -t %s:%s   (Ctrl-b d — выйти)\\033[0m\\n' "
+                 + _sh(session_name(env.get("PROJECT", _slug_of(label, key)))) + " " + _sh(key))
+    lines.append("} 2>&1 | tee -a \"$__ctf_log\"")
     lines.append("{")
     lines.append("  printf '\\033[1;36m┌─ %s ─────────────────────────────────────────\\033[0m\\n' " + _sh(label))
     lines.append("  printf '\\033[1;36m│\\033[0m started : %s\\n' \"$(date '+%Y-%m-%d %H:%M:%S')\"")
@@ -323,6 +408,8 @@ def write_stage_script(outdir, key, command, env, title=None):
     lines.append("  printf '\\033[1;36m│\\033[0m cmd     : %s\\n' " + _sh(command))
     lines.append("  printf '\\033[1;36m└─ output ───────────────────────────────────\\033[0m\\n'")
     lines.append("} 2>&1 | tee -a \"$__ctf_log\"")
+    # pid до запуска: longrun (responder) не доживёт до конца скрипта
+    lines.append(f"echo \"$$\" > {_sh(stage_pid_path(outdir, key))}")
     lines.append("__ctf_t0=$(date +%s)")
     lines.append("(")
     lines.append(command)
@@ -340,6 +427,65 @@ def write_stage_script(outdir, key, command, env, title=None):
         f.write("\n".join(lines) + "\n")
     os.chmod(path, 0o755)
     return path, log, rc
+
+
+# Порты, которые по умолчанию слушает responder (Responder.conf). Если порт
+# уже занят, responder не падает, а пишет "Error starting TCP server" и идёт
+# дальше — то есть молча не собирает хэши. Поэтому проверяем заранее.
+RESPONDER_PORTS = [21, 25, 53, 80, 88, 110, 135, 139, 143, 389, 443, 445,
+                   587, 1433, 3389, 5985, 5986, 3141]
+PORT_OWNERS = {21: "vsftpd/ftp", 25: "postfix/exim/smtp", 53: "systemd-resolved/dnsmasq",
+               80: "nginx/apache (веб-превью!)", 88: "krb5kdc", 110: "dovecot/pop3",
+               135: "rpcbind/winbind", 139: "smbd", 143: "dovecot/imap", 389: "slapd",
+               443: "nginx/apache", 445: "smbd", 587: "postfix", 1433: "mssql",
+               3389: "xrdp", 5985: "winrm", 5986: "winrm ssl", 3141: "docker"}
+
+
+def port_busy(port, timeout=1.2):
+    """Занят ли TCP-порт на машине.
+
+    Два теста: bind (EADDRINUSE = реально слушают) и connect на localhost.
+    EACCES значит «непривилегированный процесс не может забиндить <1024» —
+    это не «занят». connect нужен для случая, когда сервис слушает на
+    внешнем интерфейсе и bind на 127.0.0.1 проходит, а снаружи порт занят.
+    """
+    import errno
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    busy = False
+    try:
+        try:
+            s.bind(("0.0.0.0", port))
+        except OSError as e:
+            if e.errno == errno.EADDRINUSE:
+                busy = True
+    finally:
+        s.close()
+    if busy:
+        return True
+    c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    c.settimeout(0.4)
+    try:
+        if c.connect_ex(("127.0.0.1", port)) == 0:
+            return True
+    finally:
+        c.close()
+    return False
+
+
+def busy_ports(ports=None):
+    return [p for p in (ports or RESPONDER_PORTS) if port_busy(p)]
+
+
+def port_hint(port):
+    who = PORT_OWNERS.get(port, "")
+    return f"{port} — занят ({who})" if who else f"{port} — занят"
+
+
+def responder_env_ok():
+    """Есть ли конфиг responder и включён ли в нём режим сервера."""
+    return shutil.which("responder") is not None
 
 
 def stage_env(ctx):
@@ -618,6 +764,7 @@ def prepare_project_files(project, pipeline, outdir):
         f.write(WEB_RUNNER_TMPL)
     os.chmod(os.path.join(outdir, "_web_runner.sh"), 0o755)
     write_service_scripts(outdir, pipeline)
+    write_status_panel(outdir)
 
 
 def log_tail(path, offset=0, limit=200_000):

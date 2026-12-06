@@ -530,8 +530,16 @@ function renderStages(){
   const c = $('#content');
   const p = S.project;
   if (!p) return;
+  // если веб крутится под root, стадии идут под root: в их окнах другой пользователь
+  const uid = S.sys ? ((S.sys.diag && S.sys.diag.euid != null) ? S.sys.diag.euid : S.sys.uid) : null;
+  let rootWarn = '';
+  if (uid === 0) rootWarn = `<div class="notice" style="margin-bottom:12px">
+      ⚠ Веб-сервер работает под <b>root</b>: tmux-сессия лежит в <code>/tmp/tmux-0/</code>,
+      стадии исполняются от root. В окнах ты увидишь шелл root — это нормально.
+      Attach: <code>sudo tmux -L ctrecon attach -t ctf-${esc(p.name)}</code>
+    </div>`;
   const crit = S.counts.critical||0, high = S.counts.high||0;
-  let h = '';
+  let h = rootWarn;
   if (crit) h += `<div class="notice" style="border-color:#5c2b2b;background:#2b1616;color:#ff9b9b">
       ⚠ Критичных находок: <b>${crit}</b>. <a href="#/p/${S.pid}/triage" onclick="event.preventDefault();go('#/p/${S.pid}/triage')">Открыть триаж →</a></div>`;
   h += `<div class="card" style="margin-bottom:12px">
@@ -587,9 +595,18 @@ function renderStages(){
     </div>`;
   }
   h += `</div>`;
-  if (S.project.autostart_responder && p.stages.find(s=>s.key==='responder')?.status!=='running'){
+  const respS = p.stages.find(s=>s.key==='responder');
+  const respH = p.responder || {};
+  if (S.project.autostart_responder && respS?.status!=='running'){
     h += `<div class="warnbox" style="margin-top:14px">Responder не запущен.
       <button class="sm" style="margin-left:8px" onclick="responderStart()">▶ поднять responder</button></div>`;
+  }
+  if (respS?.status==='running' && (respH.errors||[]).length){
+    h += `<div class="warnbox" style="margin-top:14px;border-color:#5c2b2b;background:#2b1616;color:#ff9b9b">
+      Responder запущен, но не слушает ${respH.errors.length} порт(ов) — эти протоколы не будут собираться.
+      ${respH.busy?.length ? `<div class="mini" style="margin-top:6px">Заняты: ${respH.busy.map(x=>`<b>${x}</b>`).join(', ')} — скорее всего это твои же сервисы (веб-превью на :80, smbd на :445 и т.п.) или второй responder.</div>` : ''}
+      <div class="mini" style="margin-top:4px">Проверь: <code>ss -ltnp | grep -E ':(${(respH.busy||[]).join('|')})\b'</code> и убери лишний responder (<code>pkill -f Responder.py</code>).</div>
+    </div>`;
   }
   h += `<div class="card" style="margin-top:14px">
       <h3>Пайплайн целиком</h3>
@@ -683,8 +700,14 @@ async function startAll(){
   catch(e){ toast(e.message, true); }
 }
 async function responderStart(){
-  try { await api(`/api/projects/${S.pid}/responder/start`,'POST',{}); toast('responder запущен'); await loadProject(); renderStages(); }
-  catch(e){ toast(e.message, true); }
+  try {
+    const d = await api(`/api/projects/${S.pid}/responder/start`,'POST',{});
+    const h = d.health || {};
+    let msg = d.ok ? 'responder запущен' : (d.cmd || 'не удалось запустить responder');
+    if (d.ok && (h.errors||[]).length) msg += ` (не слушает ${h.errors.length} порт(ов) — см. предупреждение)`;
+    toast(msg, !d.ok || (h.errors||[]).length>0);
+    await loadProject(); renderStages();
+  } catch(e){ toast(e.message, true); }
 }
 async function restoreSession(){
   try { const d = await api(`/api/projects/${S.pid}/tmux/restore`,'POST',{});

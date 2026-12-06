@@ -163,6 +163,11 @@ class API:
             data["stages"].append(rec)
         data["findings"] = store.finding_counts(pid)
         data["session_alive"] = runner.session_exists(project["name"])
+        # диагностика responder: жив ли процесс, какие порты заняты, есть ли 'Error starting'
+        try:
+            data["responder"] = orchestrator.responder_health(project)
+        except Exception:
+            data["responder"] = {"alive": False, "pid": None, "busy": [], "errors": []}
         data["attach"] = (("sudo " if os.geteuid() == 0 else "") + runner.attach_cmd(project["name"]))
         return data
 
@@ -303,7 +308,8 @@ class API:
     def responder_start(pid):
         project = store.get_project(pid)
         ok, msg = orchestrator.start_responder(project)
-        return {"ok": ok, "cmd": msg}
+        health = orchestrator.responder_health(project)
+        return {"ok": ok, "cmd": msg, "health": health}
 
     @staticmethod
     def responder_loot(pid):
