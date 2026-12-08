@@ -32,8 +32,14 @@ sleep 2
 if kill -0 "$(cat ctfrecon.pid)" 2>/dev/null; then
   echo "[+] запущен в фоне, PID $(cat ctfrecon.pid), лог: ctfrecon.out"
   echo "[+] UI:   http://$HOST:$PORT"
-  echo "[+] tmux: sudo tmux -L ctfrecon ls        (root-сокет!)"
-  echo "    или из root-шелла: tmux -L ctfrecon attach -t ctf-<проект>"
+  if [ -n "${CTF_TMUX_SOCKET-}" ] && [ "${CTF_TMUX_SOCKET}" != "0" ]; then
+    echo "[+] tmux: sudo tmux -L ${CTF_TMUX_SOCKET} ls   (отдельный сервер)"
+    echo "    attach: sudo tmux -L ${CTF_TMUX_SOCKET} attach -t ctf-<проект>"
+  else
+    echo "[+] tmux: sudo tmux ls          (дефолтный сервер; под root — с sudo)"
+    echo "    attach: sudo tmux attach -t ctf-<проект>"
+    echo "    свои сессии: tmux ls"
+  fi
   echo "[+] стоп: ./stop.sh"
 else
   echo "[!] Не запустилось, смотри ctfrecon.out:"

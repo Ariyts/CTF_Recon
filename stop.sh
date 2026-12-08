@@ -11,4 +11,8 @@ else
   echo "[-] ctfrecon.pid не найден; pkill по app.py:"
   pkill -f "python3 app.py" && echo "[+] убит" || echo "[-] процессов app.py нет"
 fi
-echo "[i] tmux-сессии не тронуты (сканы продолжаются). Убить всё: sudo tmux -L ctfrecon kill-server"
+if [ -n "${CTF_TMUX_SOCKET-}" ] && [ "${CTF_TMUX_SOCKET}" != "0" ]; then
+  echo "[i] tmux-сессии не тронуты. Убить всё: sudo tmux -L ${CTF_TMUX_SOCKET} kill-server"
+else
+  echo "[i] tmux-сессии не тронуты. Убить всё: sudo tmux kill-session -t ctf-<проект>"
+fi

@@ -82,7 +82,7 @@ class API:
             "sessions": [p["name"] for p in store.list_projects()],
             "version": 1,
             "diag": runner.diag_info(),
-            "tmux_cmd": "sudo tmux -L ctfrecon ls" if os.geteuid() == 0 else "tmux -L ctfrecon ls",
+            "tmux_cmd": ("sudo " if os.geteuid() == 0 else "") + runner.tmux_prefix() + " ls",
         }
 
     @staticmethod
@@ -840,7 +840,7 @@ def main():
     srv = ThreadingHTTPServer((args.host, args.port), handler)
     srv.allow_remote = args.demo  # demo: превью в песочнице; боевой режим — только loopback
     print(f"[+] ctfrecon: http://{args.host}:{args.port}")
-    print(f"[+] tmux-сессии: tmux -L {runner.SOCKET} ls")
+    print(f"[+] tmux-сессии: {runner.tmux_prefix()} ls  ({runner.diag_info()['server']})")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

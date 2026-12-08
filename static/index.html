@@ -343,7 +343,8 @@ function renderSidebar(){
     </div>`;
   }
   box.innerHTML = h;
-  $('#sidefoot').innerHTML = `tmux: <span class="mono">tmux -L ctrecon ls</span>`;
+  const tcmd = (S.sys && S.sys.tmux_cmd) || 'tmux ls';
+  $('#sidefoot').innerHTML = `tmux: <span class="mono">${esc(tcmd)}</span>`;
 }
 
 /* ============================== top ============================== */
@@ -442,10 +443,20 @@ function renderDiag(sys){
       ${(d.sockets_on_disk||[]).length?'<span class="pill done">на диске</span>':'<span class="pill">ещё не создан</span>'}</div>`);
   rows.push(`<div class="row"><span class="mini" style="width:150px">команда attach</span>
       <span class="kbd" onclick="copyBtn('${esc(sys.tmux_cmd||'')}')">${esc(sys.tmux_cmd||'')}</span></div>`);
-  if (sys.diag && sys.diag.euid === 0){
+  const dg = sys.diag || {};
+  if (dg.mode === 'default'){
+    rows.push(`<div class="row"><span class="mini" style="width:150px">сервер</span>
+      <span class="pill done">дефолтный</span>&nbsp;<span class="mini">твои сессии ctf-* появятся в обычном <code>tmux ls</code>,
+      хоткеи из <code>~/.tmux.conf</code> работают. Отдельный сервер: <code>CTF_TMUX_SOCKET=ctfrecon ./start.sh</code></span></div>`);
+  } else {
+    rows.push(`<div class="row"><span class="mini" style="width:150px">сервер</span>
+      <span class="pill">отдельный сокет <b>${esc(dg.server||'')}</b></span>&nbsp;
+      <span class="mini">своих сессий не трогает, но и в обычном <code>tmux ls</code> их не видно</span></div>`);
+  }
+  if (dg.euid === 0){
     rows.push(`<div class="warnbox" style="margin:10px 0 0">
-      Приложение работает под <b>root</b> — его tmux-сервер лежит в <code>/tmp/tmux-0/</code>,
-      и из обычного аккаунта команда <code>tmux -L ctrecon attach</code> даст <b>«no sessions»</b>.
+      Приложение работает под <b>root</b> — tmux-сервер лежит в <code>/tmp/tmux-0/</code>${dg.mode==='default'?' (файл <code>default</code>)':''},
+      и из обычного аккаунта <code>${esc(dg.attach_prefix||'tmux')} attach</code> даст <b>«no sessions»</b>.
       Смотри через <b>sudo</b> или зайди root-шеллом: <code>sudo -i</code>.</div>`);
   }
   el.innerHTML = rows.join('');
@@ -533,10 +544,11 @@ function renderStages(){
   // если веб крутится под root, стадии идут под root: в их окнах другой пользователь
   const uid = S.sys ? ((S.sys.diag && S.sys.diag.euid != null) ? S.sys.diag.euid : S.sys.uid) : null;
   let rootWarn = '';
+  const tpref = (S.sys && S.sys.diag && S.sys.diag.attach_prefix) || 'tmux';
   if (uid === 0) rootWarn = `<div class="notice" style="margin-bottom:12px">
       ⚠ Веб-сервер работает под <b>root</b>: tmux-сессия лежит в <code>/tmp/tmux-0/</code>,
       стадии исполняются от root. В окнах ты увидишь шелл root — это нормально.
-      Attach: <code>sudo tmux -L ctrecon attach -t ctf-${esc(p.name)}</code>
+      Attach: <code>${esc(tpref)} attach -t ctf-${esc(p.name)}</code>
     </div>`;
   const crit = S.counts.critical||0, high = S.counts.high||0;
   let h = rootWarn;
